@@ -217,6 +217,8 @@ module exec_commands
           call find_q_surface(command, first_step, ierr)
         case ( 'pol_contour_integrals' )
           call pol_contour_integrals(command, first_step, ierr)
+        case ( 'pol_contour_integral' )
+          call pol_contour_integral(command, first_step, ierr)
         case ( 'separatrix' )
           call separatrix(command, ierr)
         case ( 'set' )
@@ -2634,12 +2636,12 @@ module exec_commands
     real*8 :: t, ri, dri, si, dsi
     real*8 :: dp_int, zjz_int, sum_dl, qint, dl, dp_dpsi
 
-    real*8 :: PSgi, dPSgi_dr, dPSgi_ds, dPSgi_drs, dPSgi_drr, dPSgi_dss
-    real*8 :: R0gi, dR0gi_dr, dR0gi_ds, dR0gi_drs, dR0gi_drr, dR0gi_dss
-    real*8 :: T0gi, dT0gi_dr, dT0gi_ds, dT0gi_drs, dT0gi_drr, dT0gi_dss
-    real*8 :: Ti0gi, dTi0gi_dr, dTi0gi_ds, dTi0gi_drs, dTi0gi_drr, dTi0gi_dss
-    real*8 :: Te0gi, dTe0gi_dr, dTe0gi_ds, dTe0gi_drs, dTe0gi_drr, dTe0gi_dss
-    real*8 :: ZJgi, dZJgi_dr, dZJgi_ds, dZJgi_drs, dZJgi_drr, dZJgi_dss
+    real*8 :: PSgi, dPSgi_dr, dPSgi_ds
+    real*8 :: R0gi, dR0gi_dr, dR0gi_ds
+    real*8 :: T0gi, dT0gi_dr, dT0gi_ds
+    real*8 :: Ti0gi, dTi0gi_dr, dTi0gi_ds
+    real*8 :: Te0gi, dTe0gi_dr, dTe0gi_ds
+    real*8 :: ZJgi, dZJgi_dr, dZJgi_ds
 
     real*8 :: RRgi, dRRgi_dr, dRRgi_ds, dRRgi_drs, dRRgi_drr, dRRgi_dss
     real*8 :: ZZgi, dZZgi_dr, dZZgi_ds, dZZgi_drs, dZZgi_drr, dZZgi_dss
@@ -2653,8 +2655,11 @@ module exec_commands
     real*8 :: Te_prof,  dTe_dpsi,dTe_dz, dTe_dpsi2, dTe_dz2, dTe_dpsi_dz, dTe_dpsi3, dTe_dpsi_dz2, dTe_dpsi2_dz
     real*8 :: particle_source, heat_source, heat_source_i, heat_source_e
 
-    real*8 :: psi_axis,  int1, int2, psi_val
-
+    real*8 :: psi_axis, int1, int2, psi_val
+    real*8 :: Ppe, Ppi, Ppt !< e/i/total perpendicular power crossing a flux surface [W]
+    real*8 :: qe, qi, qt, grad_Te, grad_Ti !< si units in the field line integrals (heatflux and perpendicular temperature gradient)
+    real*8 :: T_norm, Tt_R, Tt_Z, Te_R, Te_Z, Ti_R, Ti_Z, psi_norm, ZKe_prof, ZKi_prof, ZK_prof, ZK_norm
+    real*8 :: rho, Te, dTe_dr, dTe_ds, Ti, dTi_dr, dTi_ds, Tt, dTt_dr, dTt_ds
 
     ierr = 0
 
@@ -2690,7 +2695,7 @@ module exec_commands
     call find_flux_surfaces(0, ES%xpoint, ES%xcase, node_list, element_list, surface_list)
 
     ! --- Prepare output array: (n_flux-1) rows, 18 columns
-    allocate(res1d(n_flux-1, 18))
+    allocate(res1d(n_flux-1, 22))
 
     ! --- Loop surfaces (skip i=1 like export_helena)
     do i = 2, surface_list%n_psi
@@ -2699,6 +2704,9 @@ module exec_commands
       qint    = 0.d0
       int1    = 0.d0
       int2    = 0.d0
+      Ppe     = 0.d0
+      Ppi     = 0.d0
+      Ppt     = 0.d0
 
       do k = 1, surface_list%flux_surfaces(i)%n_pieces
         do ig = 1, 4
@@ -2720,13 +2728,15 @@ module exec_commands
 
           i_elm = surface_list%flux_surfaces(i)%elm(k)
 
-          call interp(node_list,element_list,i_elm,var_psi,1,ri,si,PSgi,dPSgi_dr,dPSgi_ds,dPSgi_drs,dPSgi_drr,dPSgi_dss)
+          call interp(node_list,element_list,i_elm,var_psi,1,ri,si,PSgi,dPSgi_dr,dPSgi_ds)
+          call interp(node_list,element_list,i_elm,var_rho,1,ri,si,rho)
 
           call interp_RZ(node_list,element_list,i_elm,ri,si,RRgi,dRRgi_dr,dRRgi_ds,dRRgi_drs,dRRgi_drr,dRRgi_dss, &
                                                         ZZgi,dZZgi_dr,dZZgi_ds,dZZgi_drs,dZZgi_drr,dZZgi_dss)
 
           ! Avoid open flux surfaces
-          if (get_psi_n(PSgi,ZZgi) >= 1.d0)  cycle
+          psi_norm = get_psi_n(PSgi,ZZgi)
+          if (psi_norm >= 1.d0)  cycle
 
           dRRgi_dt = dRRgi_dr * dri + dRRgi_ds * dsi
           dZZgi_dt = dZZgi_dr * dri + dZZgi_ds * dsi
@@ -2740,10 +2750,60 @@ module exec_commands
 
           grad_psi = sqrt(PSI_R*PSI_R + PSI_Z*PSI_Z)
 
+          T_norm = 1.d0 / (K_BOLTZ * MU_ZERO * central_density * 1.d20)
+          !perpendicular temperature gradient defined as positive for outgoing flux, so in si units 
+          !grad_perp_T = T_norm [ grad(T) . grad(psi) / |grad(psi)| ] (psi_ax - psi_bnd) / |psi_ax - psi_bnd|
+          !e.g. at outer midplane, for psi_ax  < psi_bnd we get T_R < 0, psi_R > 0 so grad_perp_T > 0 as required  
+          if (with_TiTe) then
+            call interp(node_list,element_list,i_elm,var_Te,1,ri,si,Te,dTe_dr,dTe_ds)
+            call interp(node_list,element_list,i_elm,var_Ti,1,ri,si,Ti,dTi_dr,dTi_ds)
+            Te_R = (   dTe_dr * dZZgi_ds - dTe_ds * dZZgi_dr ) / RZjac
+            Te_Z = ( - dTe_dr * dRRgi_ds + dTe_ds * dRRgi_dr ) / RZjac
+            Ti_R = (   dTi_dr * dZZgi_ds - dTi_ds * dZZgi_dr ) / RZjac
+            Ti_Z = ( - dTi_dr * dRRgi_ds + dTi_ds * dRRgi_dr ) / RZjac
+          else
+            call interp(node_list,element_list,i_elm,var_T,1,ri,si,Tt,dTt_dr,dTt_ds)
+            Tt_R = (   dTt_dr * dZZgi_ds - dTt_ds * dZZgi_dr ) / RZjac
+            Tt_Z = ( - dTt_dr * dRRgi_ds + dTt_ds * dRRgi_dr ) / RZjac
+            Te_R = Tt_R / 2.d0
+            Te_Z = Tt_Z / 2.d0
+            Ti_R = Tt_R / 2.d0
+            Ti_Z = Tt_Z / 2.d0
+          endif
+
+          grad_Te = T_norm * (Te_R*PSI_R + Te_Z*PSI_Z)*(ES%psi_axis - ES%psi_bnd) / (abs(ES%psi_axis - ES%psi_bnd) * grad_psi) !K/m
+          grad_Ti = T_norm * (Ti_R*PSI_R + Ti_Z*PSI_Z)*(ES%psi_axis - ES%psi_bnd) / (abs(ES%psi_axis - ES%psi_bnd) * grad_psi)
+
+          if ( with_TiTe ) then
+            if (use_zkperp_times_density) then
+              ZKi_prof = get_zk_iperp(psi_norm) * max(rho,zkperp_density_floor)
+              ZKe_prof = get_zk_eperp(psi_norm) * max(rho,zkperp_density_floor)
+            else
+              ZKi_prof = get_zk_iperp(psi_norm)
+              ZKe_prof = get_zk_eperp(psi_norm)
+            endif
+          else
+            if (use_zkperp_times_density) then
+              ZK_prof = get_zkperp(psi_norm) * max(rho,zkperp_density_floor)
+            else
+              ZK_prof = get_zkperp(psi_norm)
+            endif
+            ZKe_prof = ZK_prof
+            ZKi_prof = ZK_prof
+          end if
+          ZK_norm = sqrt((central_density * 1.d20) / ( MU_ZERO * central_mass * ATOMIC_MASS_UNIT)) / (gamma - 1) !from JOREK units to kappa [m^-1 s^-1]
+          ! q_{e/i/total} [W/m^2] = kappa_{e/i/total} [m^-1 s^-1] * grad_perp T_{e/i/total) [K/m] * k_B [J/K]
+          qe = ZK_norm * ZKe_prof * grad_Te * K_BOLTZ
+          qi = ZK_norm * ZKi_prof * grad_Ti * K_BOLTZ
+          qt  = ZK_norm * (ZKe_prof * grad_Te + ZKi_prof * grad_Ti) * K_BOLTZ
+
           sum_dl  = sum_dl  + wgs(ig) * dl
           qint    = qint    + wgs(ig) * (1.d0/(RRgi*grad_psi)) * dl
           int1    = int1    + wgs(ig) * RRgi / grad_psi * dl
           int2    = int2    + wgs(ig) * RRgi * grad_psi * dl
+          Ppe     = Ppe     + wgs(ig) * qe * TWOPI * RRgi * dl ! power outflowing from a flux surface is p = \oint q_perp dA, where dA = 2 pi R dl
+          Ppi     = Ppi     + wgs(ig) * qi * TWOPI * RRgi * dl
+          Ppt     = Ppt     + wgs(ig) * qt * TWOPI * RRgi * dl
 
         end do
       end do
@@ -2810,11 +2870,16 @@ module exec_commands
       endif
       res1d(i-1,17) = ES%psi_axis
       res1d(i-1,18) = ES%psi_bnd
+      res1d(i-1,19) = Ppe
+      res1d(i-1,20) = Ppi
+      res1d(i-1,21) = Ppt
+      res1d(i-1,22) = sum_dl
+
 
     end do ! psi surfaces
 
     ! --- Write out (table with header/comments like other postproc commands)
-    tmp_expr_list%n_expr = 18
+    tmp_expr_list%n_expr = 22
     tmp_expr_list%expr(1)%name = 'Psi_n'
     tmp_expr_list%expr(2)%name = 'R/|gradPsi|'
     tmp_expr_list%expr(3)%name = 'R|gradPsi|'
@@ -2833,6 +2898,11 @@ module exec_commands
     tmp_expr_list%expr(16)%name = 'src_heat'
     tmp_expr_list%expr(17)%name = 'psi_axis'
     tmp_expr_list%expr(18)%name = 'psi_bnd'
+    tmp_expr_list%expr(19)%name = 'P_perp_e[W]'
+    tmp_expr_list%expr(20)%name = 'P_perp_i[W]'
+    tmp_expr_list%expr(21)%name = 'P_perp_t[W]'
+    tmp_expr_list%expr(22)%name = 'dl [m]'
+    
 
     call write_ascii_1d(ierr, ES, tmp_expr_list, res1d, FORM_TABLE, header=.true., &
       filename=trim(filename), append=(.not.first_step), blanks=.true., comment=trim(comment))
@@ -2844,6 +2914,49 @@ module exec_commands
   end subroutine pol_contour_integrals
 
 
+
+
+  !> Poloidal contour integrals using expressions
+  subroutine pol_contour_integral(command, first_step, ierr)
+
+    ! --- Routine parameters
+    type(type_command), intent(in)  :: command     !< Command to be executed
+    logical,            intent(in)  :: first_step  !< First time step of a for loop?
+    integer,            intent(out) :: ierr        !< Error flag
+
+    ! --- Local variables
+    real*8  :: Rstart, Zstart, Rend, Zend, phi
+    integer :: units, npts, n_flux
+    character(len=1024) :: filename, comment
+
+    ierr = 0
+
+    ! --- Some checks
+    call check_args(command%n_args,ierr,0,1);  if ( ierr /= 0 ) return
+    call check_step_imported(ierr);          if ( ierr /= 0 ) return
+    call check_exprs_selected(ierr);         if ( ierr /= 0 ) return
+
+    ! --- Preparation
+    units  = get_int_setting('units', ierr);      if ( ierr /= 0 ) return
+    npts   = get_int_setting('linepoints', ierr); if ( ierr /= 0 ) return
+    n_flux = get_int_setting('surfaces', ierr); if ( ierr /= 0 ) return
+
+    if (n_flux < 2) then
+      write(*,*) 'ERROR in pol_contour_integral: need at least 2 surfaces.'
+      ierr = 1
+      return
+    end if
+
+    write(filename,'(15a)') trim(DIR), 'integrate_exprs_along_line_R', trim(real2str(Rstart)), '..',             &
+      trim(real2str(Rend)), '_Z', trim(real2str(Zstart)), '..', trim(real2str(Zend)), '_p',                &
+      trim(real2str(phi)), trim(step_range_string(loop_min_step,loop_max_step)), '.dat'
+
+    write(comment,'(a,i6.6)') 'time step #', index_now
+
+    call int_along_pol_lineout(node_list, element_list, ES, units, expr_list, the_sum, phi, Rstart, Zstart,    &
+      Rend, Zend, npts, ierr, filename, append=(.not.first_step), comment=trim(comment) )
+
+  end subroutine int_along_pol_line
 
   
 
